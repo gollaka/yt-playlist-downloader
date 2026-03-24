@@ -1,11 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { exec } from 'child_process';
-import { promisify } from 'util';
+import youtubeDl from 'youtube-dl-exec';
 import { mkdtemp, readdir, readFile, rm } from 'fs/promises';
 import { join } from 'path';
 import { tmpdir } from 'os';
+import { createWriteStream } from 'fs';
+import archiver from 'archiver';
 
-const execAsync = promisify(exec);
+// Vercel Pro/Enterprise: extend timeout to 5 minutes
+export const maxDuration = 300;
 
 function sanitizeUrl(url: string): string {
   try {
@@ -29,60 +31,50 @@ export async function POST(req: NextRequest) {
 
     const safeUrl = sanitizeUrl(url.trim());
 
-    // Step 1 — Download all videos as individual mp4 files.
-    // -i: skip unavailable/403 videos instead of aborting.
-    // yt-dlp exits with code 1 on partial failures even with -i, so we
-    // catch and only hard-fail when zero files were downloaded.
-    await execAsync(
-      `yt-dlp -i ` +
-      `-f "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best" ` +
-      `--merge-output-format mp4 ` +
-      `--extractor-retries 3 ` +
-      `--js-runtimes nodejs ` +
-      `--no-warnings ` +
-      `-o "${tempDir}/%(playlist_index)s - %(title)s.%(ext)s" ` +
-      `"${safeUrl}"`,
-      { timeout: 3_600_000 }
-    ).catch(() => { /* yt-dlp exits 1 on partial failures — handled below */ });
+    // Download all videos as individual mp4 files using bundled yt-dlp binary.
+    // Uses 'best[ext=mp4]/best' (pre-merged single stream) — no ffmpeg needed,
+    // so this works on Vercel and any serverless environment.
+    // yt-dlp exits 1 on partial failures with -i, resolved unconditionally.
+    await new Promise<void>((resolve) => {
+      const proc = (youtubeDl as any).exec(safeUrl, {
+        ignoreErrors: true,
+        format: 'best[ext=mp4]/best',
+        extractorRetries: 3,
+        jsRuntimes: 'nodejs',
+        noWarnings: true,
+        output: `${tempDir}/%(playlist_index)s - %(title)s.%(ext)s`,
+      });
+      proc.on('close', () => resolve());
+      proc.on('error', () => resolve());
+    });
 
     const parts = (await readdir(tempDir))
-      .filter((f) => f.endsWith('.mp4'))
-      .sort(); // sort by playlist index prefix
+      .filter((f) => /\.(mp4|webm|mkv)$/.test(f))
+      .sort();
 
     if (parts.length === 0) throw new Error('No video files were downloaded');
 
-    if (parts.length === 1) {
-      // Single video — just return it directly
-      const buf = await readFile(join(tempDir, parts[0]));
-      return new NextResponse(buf, {
-        status: 200,
-        headers: {
-          'Content-Type': 'video/mp4',
-          'Content-Disposition': `attachment; filename="${parts[0]}"`,
-          'x-filename': parts[0],
-        },
-      });
-    }
+    // ZIP all individual video files — no ffmpeg concat required
+    const zipPath = join(tempDir, 'playlist_videos.zip');
+    await new Promise<void>((resolve, reject) => {
+      const output = createWriteStream(zipPath);
+      const archive = archiver('zip', { zlib: { level: 1 } }); // level 1: fast, videos are already compressed
+      output.on('close', resolve);
+      archive.on('error', reject);
+      archive.pipe(output);
+      for (const f of parts) {
+        archive.file(join(tempDir, f), { name: f });
+      }
+      archive.finalize();
+    });
 
-    // Step 2 — Concatenate all mp4 files using ffmpeg concat demuxer
-    const listPath = join(tempDir, 'filelist.txt');
-    const listContent = parts.map((f) => `file '${join(tempDir, f)}'`).join('\n');
-    const { writeFile } = await import('fs/promises');
-    await writeFile(listPath, listContent);
-
-    const outputPath = join(tempDir, 'playlist.mp4');
-    await execAsync(
-      `ffmpeg -y -f concat -safe 0 -i "${listPath}" -c copy "${outputPath}"`,
-      { timeout: 3_600_000 }
-    );
-
-    const videoBuffer = await readFile(outputPath);
-    return new NextResponse(videoBuffer, {
+    const zipBuffer = await readFile(zipPath);
+    return new NextResponse(zipBuffer, {
       status: 200,
       headers: {
-        'Content-Type': 'video/mp4',
-        'Content-Disposition': 'attachment; filename="playlist.mp4"',
-        'x-filename': 'playlist.mp4',
+        'Content-Type': 'application/zip',
+        'Content-Disposition': 'attachment; filename="playlist_videos.zip"',
+        'x-filename': 'playlist_videos.zip',
       },
     });
   } catch (e: any) {

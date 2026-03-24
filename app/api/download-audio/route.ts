@@ -1,13 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { exec } from 'child_process';
-import { promisify } from 'util';
+import youtubeDl from 'youtube-dl-exec';
 import { mkdtemp, readdir, readFile, rm } from 'fs/promises';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { createWriteStream } from 'fs';
 import archiver from 'archiver';
 
-const execAsync = promisify(exec);
+// Vercel Pro/Enterprise: extend timeout to 5 minutes
+export const maxDuration = 300;
 
 function sanitizeUrl(url: string): string {
   try {
@@ -31,22 +31,26 @@ export async function POST(req: NextRequest) {
 
     const safeUrl = sanitizeUrl(url.trim());
 
-    // Download best audio for each video as mp3.
-    // -i: skip unavailable/403 videos instead of aborting.
-    // yt-dlp exits with code 1 when ANY video fails (even with -i), so we
-    // catch the rejection and only hard-fail when zero files were downloaded.
-    await execAsync(
-      `yt-dlp -i -x --audio-format mp3 --audio-quality 0 ` +
-      `-f "bestaudio/best" ` +
-      `--extractor-retries 3 ` +
-      `--js-runtimes nodejs ` +
-      `--no-warnings ` +
-      `-o "${tempDir}/%(playlist_index)s - %(title)s.%(ext)s" ` +
-      `"${safeUrl}"`,
-      { timeout: 3_600_000 }
-    ).catch(() => { /* yt-dlp exits 1 on partial failures — handled below */ });
+    // Download native audio format (m4a/webm) — no ffmpeg conversion needed,
+    // so this works on Vercel and any serverless environment.
+    // yt-dlp exits 1 on partial failures with -i, so we resolve unconditionally
+    // and check for files afterwards.
+    await new Promise<void>((resolve) => {
+      const proc = (youtubeDl as any).exec(safeUrl, {
+        ignoreErrors: true,
+        format: 'bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio',
+        extractorRetries: 3,
+        jsRuntimes: 'nodejs',
+        noWarnings: true,
+        output: `${tempDir}/%(playlist_index)s - %(title)s.%(ext)s`,
+      });
+      proc.on('close', () => resolve());
+      proc.on('error', () => resolve()); // resolve even on error; checked below
+    });
 
-    const files = (await readdir(tempDir)).filter((f) => f.endsWith('.mp3'));
+    const files = (await readdir(tempDir)).filter((f) =>
+      /\.(m4a|webm|opus|ogg|mp3)$/.test(f)
+    );
     if (files.length === 0) throw new Error('No audio files were downloaded');
 
     // Stream a ZIP back to the client

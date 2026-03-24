@@ -1,11 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { exec } from 'child_process';
-import { promisify } from 'util';
+import youtubeDl from 'youtube-dl-exec';
 
-const execAsync = promisify(exec);
+// Vercel Pro/Enterprise: extend timeout to 5 minutes
+export const maxDuration = 300;
 
 function sanitizeUrl(url: string): string {
-  // Only allow youtube.com and youtu.be URLs
   try {
     const parsed = new URL(url);
     if (!['www.youtube.com', 'youtube.com', 'youtu.be', 'm.youtube.com'].includes(parsed.hostname)) {
@@ -17,6 +16,13 @@ function sanitizeUrl(url: string): string {
   }
 }
 
+function formatDuration(secs: number): string {
+  if (!secs) return 'N/A';
+  const m = Math.floor(secs / 60);
+  const s = String(Math.floor(secs % 60)).padStart(2, '0');
+  return `${m}:${s}`;
+}
+
 export async function POST(req: NextRequest) {
   try {
     const { url } = await req.json();
@@ -26,34 +32,28 @@ export async function POST(req: NextRequest) {
 
     const safeUrl = sanitizeUrl(url.trim());
 
-    // Fetch playlist metadata (title + flat list of entries) with a 60s timeout
-    const { stdout } = await execAsync(
-      `yt-dlp --flat-playlist --dump-json --no-warnings "${safeUrl}"`,
-      { timeout: 60_000 }
-    );
+    // --dump-single-json with --flat-playlist returns one JSON object
+    // with an `entries` array — no shell, uses bundled yt-dlp binary.
+    const info = await (youtubeDl as any)(safeUrl, {
+      flatPlaylist: true,
+      dumpSingleJson: true,
+      noWarnings: true,
+      extractorRetries: 3,
+      jsRuntimes: 'nodejs',
+    }) as any;
 
-    const lines = stdout.trim().split('\n').filter(Boolean);
-    if (lines.length === 0) throw new Error('No videos found in playlist');
+    const entries: any[] = info.entries ?? [];
+    if (entries.length === 0) throw new Error('No videos found in playlist');
 
-    const videos = lines.map((line) => {
-      const v = JSON.parse(line);
-      const durationSec = v.duration ?? 0;
-      const mins = Math.floor(durationSec / 60);
-      const secs = String(Math.floor(durationSec % 60)).padStart(2, '0');
-      return {
-        id: v.id,
-        title: v.title ?? v.id,
-        duration: durationSec ? `${mins}:${secs}` : 'N/A',
-        thumbnail: v.thumbnails?.[0]?.url ?? `https://i.ytimg.com/vi/${v.id}/mqdefault.jpg`,
-        uploader: v.uploader ?? v.channel ?? 'Unknown',
-      };
-    });
+    const videos = entries.map((v: any) => ({
+      id: v.id,
+      title: v.title ?? v.id,
+      duration: formatDuration(v.duration ?? 0),
+      thumbnail: v.thumbnails?.[0]?.url ?? `https://i.ytimg.com/vi/${v.id}/mqdefault.jpg`,
+      uploader: v.uploader ?? v.channel ?? 'Unknown',
+    }));
 
-    // Playlist title: from first entry's playlist_title or fallback
-    const first = JSON.parse(lines[0]);
-    const title = first.playlist_title ?? first.playlist ?? 'YouTube Playlist';
-
-    return NextResponse.json({ title, videos });
+    return NextResponse.json({ title: info.title ?? 'YouTube Playlist', videos });
   } catch (e: any) {
     const msg: string = e?.message ?? 'Unknown error';
     if (msg.includes('Only YouTube') || msg.includes('Invalid URL')) {

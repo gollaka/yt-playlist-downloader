@@ -137,14 +137,14 @@ export default function Home() {
                 disabled={busy}
                 className="flex-1 flex items-center justify-center gap-2 bg-green-700 hover:bg-green-600 disabled:opacity-40 text-white px-4 py-3 rounded-lg text-sm font-semibold transition-colors"
               >
-                <span>🎵</span> Download all audio (ZIP)
+                <span>🎵</span> Download all audio (ZIP / M4A)
               </button>
               <button
                 onClick={() => download('video')}
                 disabled={busy}
                 className="flex-1 flex items-center justify-center gap-2 bg-blue-700 hover:bg-blue-600 disabled:opacity-40 text-white px-4 py-3 rounded-lg text-sm font-semibold transition-colors"
               >
-                <span>🎬</span> Download as single MP4
+                <span>🎬</span> Download all videos (ZIP)
               </button>
             </div>
           </div>
